@@ -4,7 +4,7 @@ FastAPI serves courses and assessments. A separate Procrastinate worker uses the
 
 ## Run locally
 
-1. In `BE`, create a Python 3.12+ virtual environment and install `requirements.txt`.
+1. Start a local PostgreSQL server and create the development database, or use a hosted PostgreSQL project. In `BE`, create a Python 3.12+ virtual environment and install `requirements.txt`.
 2. Add the settings you need from `.env.example` to `.env`. Keep any existing OpenAI key. `DATABASE_URL` points at an empty development database through a direct or session-mode connection. The migration stores application and queue data in the `breakthings` schema. Use `SUPABASE_URL` with a Supabase project that signs access tokens with an asymmetric key. For local testing on loopback, you can set `BREAKTHINGS_DEV_USER_ID` with `SUPABASE_URL` empty.
 3. Run the application migration and install the job queue schema once per new database.
 
