@@ -1,6 +1,6 @@
 # BreakThings backend
 
-FastAPI serves courses and assessments. A separate Procrastinate worker uses the same PostgreSQL database to generate diagnostics, outlines, and lessons. The Next.js app can use the API documented at `http://127.0.0.1:8000/docs`.
+FastAPI serves courses and lesson checks. A separate Procrastinate worker uses the same PostgreSQL database to generate outlines and lessons. The Next.js app can use the API documented at `http://127.0.0.1:8000/docs`.
 
 ## Run locally
 
@@ -18,7 +18,8 @@ FastAPI serves courses and assessments. A separate Procrastinate worker uses the
 ## Try the learning loop
 
 - `POST /v1/courses` with `{"goal":"Learn React hooks by building a search form"}`. You can provide `source_url`, `notes`, `weekly_minutes`, or `experience` (`beginner`, `some_experience`, or `experienced`). An `Idempotency-Key` header makes a create retry reuse the same course.
-- Poll `GET /v1/courses/{id}`. If the course requests clarification, submit `{"reply":"..."}` to `POST /v1/courses/{id}/clarification`.
-- Submit `{"answers":{"<question UUID>":0}}` to the diagnostic or lesson attempts endpoint. Include every question in the check. Use a zero-based option index or `null` for “I’m not sure.” Resubmitting the same check and answers returns the recorded result.
+- Poll `GET /v1/courses/{id}` for `outline`, which is generated from the goal and any supplied experience or time budget. If the course requests clarification, submit `{"reply":"...","clarification_revision":1}` to `POST /v1/courses/{id}/clarification` with the revision from the detail response. Resume polling for the next clarification or the syllabus.
+- The first detail request for an older course waiting on a skills assessment queues its syllabus automatically. The `diagnostic` response field is always empty. `POST /v1/courses/{id}/diagnostic` is a deprecated alias of `POST /v1/courses/{id}/plan` and requires no answers.
+- Submit `{"answers":{"<question UUID>":0}}` to `POST /v1/courses/{id}/lessons/{lesson_id}/attempts` for a lesson check. Use a zero-based option index or `null` for “I’m not sure.” Resubmitting the same check and answers returns the recorded result.
 - Use `GET /v1/sources/youtube?url=...` to preview a public or unlisted playlist. Set `YOUTUBE_API_KEY` to enable the endpoint. Preview data is displayed separately from generation.
 - Use `POST /v1/sources/udemy` with `{"url":"https://www.udemy.com/course/<slug>/"}` to test public outline extraction. It uses the indexed Udemy page and requires an exact source match. A course created with the URL can use that outline when available and can ask the learner for their goal when the outline is unavailable.

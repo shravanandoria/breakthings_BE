@@ -10,8 +10,16 @@ import settings
 
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "learning-1"
+PROMPT_VERSION = "learning-4"
 Output = TypeVar("Output", bound=BaseModel)
+OUTLINE_INSTRUCTIONS = (
+    "Create 2–6 ordered modules with 1–3 objectives each. Use only the supplied or returned skill keys. "
+    "Include at least one objective that directly serves the learning goal. Order prerequisites before "
+    "their applications. Mark only skippable introductory prerequisites as introductory. "
+    "Use the learner's stated experience and available time to set the pace. For beginners, include "
+    "foundations and a guided progression. For experienced learners, emphasize more advanced work "
+    "within the goal. Do not write lessons yet."
+)
 
 
 class GenerationUnavailable(Exception):
@@ -34,14 +42,6 @@ class Question(BaseModel):
     explanation: str
 
 
-class Intake(BaseModel):
-    title: str
-    goal: str
-    clarification: str
-    skills: list[Skill]
-    diagnostic: list[Question]
-
-
 class Objective(BaseModel):
     title: str
     skill_key: str
@@ -55,6 +55,13 @@ class Module(BaseModel):
 
 class Outline(BaseModel):
     modules: list[Module]
+
+
+class Intake(Outline):
+    title: str
+    goal: str
+    skills: list[Skill]
+    clarification: str
 
 
 class Lesson(BaseModel):
@@ -103,47 +110,52 @@ def checked_question(question: Question, skill_keys: set[str]) -> dict:
 async def make_intake(course: dict) -> dict:
     result = await generate(
         Intake,
-        "Infer a concrete learning goal. If the input is broad, ask one focused clarification and return "
-        "empty skills and diagnostic. If a clarification reply is supplied, make reasonable assumptions "
-        "and proceed. Otherwise supply 4–6 distinct multiple-choice or code-reading questions with "
-        "four options each, each tied to one of 3–10 unique relevant skills. Use short stable skill keys. "
-        "Test important prerequisites with two distinct questions where feasible. Return empty clarification "
-        "when ready. Use course titles and outline as topic guidance when supplied.",
-        {"request": course["request"], "source": course["source"], "reply": course["intake_reply"]},
+        "Use the original request and all clarification replies to plan the course. Ask a focused follow-up "
+        "about the learner's goal, scope, intended project, preferences, or constraints whenever the answer "
+        "would materially change the syllabus. Ask only for details the learner has yet to provide. "
+        "Never quiz, grade, or test the learner's knowledge or ability during intake. Use their self-reported "
+        "experience and make reasonable assumptions where needed. If asking a question, put it in clarification "
+        "and leave skills and modules empty. When you have enough context, return an empty clarification, a "
+        "title, a concrete learning goal, and 3–10 unique relevant skills with short stable keys. "
+        "Use course titles and outlines as topic guidance when supplied. " + OUTLINE_INSTRUCTIONS,
+        {
+            "request": course["request"], "source": course["source"],
+            "clarifications": [
+                {"question": turn["question"], "reply": turn["reply"]} for turn in course["clarification_history"]
+            ],
+        },
     )
-    if result.clarification.strip() and not course["intake_reply"]:
+    if result.clarification.strip():
         return {"clarification": result.clarification}
 
     skill_keys = {skill.key for skill in result.skills}
-    prompts = {" ".join(question.prompt.casefold().split()) for question in result.diagnostic}
     if (
         not result.title.strip() or not result.goal.strip()
         or not 3 <= len(result.skills) <= 10 or len(skill_keys) != len(result.skills)
         or any(not skill.key.strip() or not skill.name.strip() for skill in result.skills)
-        or not 4 <= len(result.diagnostic) <= 6 or len(prompts) != len(result.diagnostic)
     ):
-        raise GenerationUnavailable("The model returned an invalid diagnostic.", retryable=True)
+        raise GenerationUnavailable("The model returned invalid course details.", retryable=True)
     return {
         "title": result.title, "goal": result.goal,
         "skills": [skill.model_dump() for skill in result.skills],
-        "diagnostic": [checked_question(question, skill_keys) for question in result.diagnostic],
+        "outline": checked_outline(result, skill_keys),
     }
 
 
 async def make_outline(course: dict, evidence: list[dict]) -> list[dict]:
     result = await generate(
         Outline,
-        "Create 2–6 ordered modules with 1–3 objectives each. Use only the supplied skill keys. "
-        "Include at least one goal objective. Mark only skippable introductory prerequisite objectives "
-        "as introductory. Order prerequisites before their applications. Use the diagnostic evidence "
-        "and experience to set the pace. Do not write lessons yet.",
+        OUTLINE_INSTRUCTIONS + " Use any skill evidence provided to further tailor the syllabus.",
         {
             "goal": course["goal"], "source": course["source"], "skills": course["skills"],
             "weekly_minutes": course["request"].get("weekly_minutes"),
             "experience": course["request"].get("experience"), "evidence": evidence,
         },
     )
-    skill_keys = {skill["key"] for skill in course["skills"]}
+    return checked_outline(result, {skill["key"] for skill in course["skills"]})
+
+
+def checked_outline(result: Outline, skill_keys: set[str]) -> list[dict]:
     objectives = [objective for module in result.modules for objective in module.objectives]
     if (
         not 2 <= len(result.modules) <= 6

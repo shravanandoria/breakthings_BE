@@ -59,7 +59,8 @@ def overview(course: dict) -> dict:
     resolved = sum("pending" not in module_status for module_status in statuses)
     return {
         "id": course["id"], "title": course["title"], "goal": course["goal"] or course["request"].get("goal"),
-        "stage": course["stage"], "progress": round(100 * resolved / len(modules)) if modules else 0,
+        "stage": "planning" if course["stage"] == "diagnostic" else course["stage"],
+        "progress": round(100 * resolved / len(modules)) if modules else 0,
         "module_count": len(modules), "created_at": course["created_at"],
     }
 
@@ -81,7 +82,8 @@ async def course_detail(connection, course: dict) -> dict:
     return {
         **overview(course), "source": {key: value for key, value in course["source"].items() if key != "outline"},
         "outline": course["outline"], "generation": step, "clarification": course["clarification"],
-        "diagnostic": [public_question(q) for q in course["diagnostic"]] if course["stage"] == "diagnostic" else [],
+        "clarification_revision": course["revision"] if course["stage"] == "clarification" else None,
+        "diagnostic": [],
         "lesson": public_lesson(current), "lessons": lessons,
     }
 
@@ -91,6 +93,12 @@ async def evidence_for(connection, course_id: UUID) -> list[dict]:
         connection, "SELECT skill_key, correct FROM skill_evidence WHERE course_id = %s ORDER BY sequence",
         (course_id,),
     )
+
+
+async def queue_plan(connection, course: dict) -> None:
+    await connection.execute("UPDATE courses SET stage = 'planning' WHERE id = %s", (course["id"],))
+    course["stage"] = "planning"
+    await enqueue(connection, course, "plan")
 
 
 async def queue_next_lesson(connection, course: dict) -> None:

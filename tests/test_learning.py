@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
+from psycopg.types.json import Jsonb
 
 import learning_ai
 import settings
@@ -24,15 +25,8 @@ def check(skill: str, prompt: str) -> learning_ai.Question:
 
 
 async def fixture_generation(schema, instructions, context):
-    if schema is learning_ai.Intake:
-        return learning_ai.Intake(
-            title="React hooks", goal="Build a search form", clarification="",
-            skills=[learning_ai.Skill(key=skill, name=skill) for skill in ("basics", "hooks", "app")],
-            diagnostic=[check("basics", "Variable scope?"), check("basics", "Array mapping?"),
-                        check("hooks", "Effect timing?"), check("app", "Form updates?")],
-        )
-    if schema is learning_ai.Outline:
-        return learning_ai.Outline(modules=[
+    if schema in (learning_ai.Intake, learning_ai.Outline):
+        modules = [
             learning_ai.Module(title="Prerequisites", objectives=[
                 learning_ai.Objective(title="Basics", skill_key="basics", introductory=True),
             ]),
@@ -40,7 +34,18 @@ async def fixture_generation(schema, instructions, context):
                 learning_ai.Objective(title="Hooks", skill_key="hooks", introductory=False),
                 learning_ai.Objective(title="App", skill_key="app", introductory=False),
             ]),
-        ])
+        ]
+        if schema is learning_ai.Outline:
+            return learning_ai.Outline(modules=modules)
+        clarifications = context["clarifications"]
+        if context["request"]["goal"] == "Learn something new" and len(clarifications) < 2:
+            questions = ["Would you like to build a web app?", "Would you like to focus on a search form?"]
+            return learning_ai.Intake(title="", goal="", clarification=questions[len(clarifications)], skills=[], modules=[])
+        return learning_ai.Intake(
+            title="React hooks", goal="Build a search form", modules=modules,
+            skills=[learning_ai.Skill(key=skill, name=skill) for skill in ("basics", "hooks", "app")],
+            clarification="",
+        )
     skill = context["objective"]["skill_key"]
     return learning_ai.Lesson(
         title=f"{skill} {context['variant']}", explanation="An explanation", example="A worked example",
@@ -108,11 +113,11 @@ class LearningFlowTest(unittest.TestCase):
 
         with patch.object(settings, "DATABASE_URL", os.environ["BREAKTHINGS_TEST_DATABASE_URL"]), patch.object(
             learning_ai, "generate", side_effect=fixture_generation,
-        ):
+        ) as generate:
             async with app.router.lifespan_context(app), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test",
             ) as client:
-                request = {"goal": "Learn React hooks"}
+                request = {"goal": "Learn React", "experience": "beginner", "weekly_minutes": 90}
                 key = {"Idempotency-Key": str(uuid4())}
                 created, duplicate = await asyncio.gather(*[
                     client.post("/v1/courses", json=request, headers=key) for _ in range(2)
@@ -122,21 +127,22 @@ class LearningFlowTest(unittest.TestCase):
                 path = f"/v1/courses/{created.json()['id']}"
 
                 await drain_queue()
-                diagnostic = (await client.get(path)).json()["diagnostic"]
-                self.assertEqual(len(diagnostic), 4)
-                self.assertNotIn("correct_index", diagnostic[0])
-                answers = {"answers": {question["id"]: 0 for question in diagnostic}}
-                response = await client.post(path + "/diagnostic", json=answers)
-                self.assertEqual(response.status_code, 202, response.text)
-                duplicate = await client.post(path + "/diagnostic", json=answers)
-                self.assertEqual(duplicate.json()["attempt_id"], response.json()["attempt_id"])
-
-                await drain_queue()
                 course = (await client.get(path)).json()
-                self.assertEqual(course["outline"][0]["objectives"][0]["status"], "skipped")
-                self.assertEqual(course["progress"], 50)
+                self.assertEqual(course["stage"], "learning")
+                self.assertEqual(course["diagnostic"], [])
+                self.assertEqual(len(course["outline"]), 2)
+                self.assertEqual(course["outline"][0]["objectives"][0]["status"], "pending")
+                self.assertEqual([call.args[0] for call in generate.await_args_list],
+                                 [learning_ai.Intake, learning_ai.Lesson])
+                generation_request = generate.await_args_list[0].args[2]["request"]
+                self.assertEqual((generation_request["experience"], generation_request["weekly_minutes"]),
+                                 ("beginner", 90))
                 lesson = course["lesson"]
+                self.assertEqual(lesson["title"], "basics instruction")
                 self.assertNotIn("correct_index", lesson["check"])
+                await client.post(f"{path}/lessons/{lesson['id']}/attempts", json={"answers": {lesson["check"]["id"]: 0}})
+                await drain_queue()
+                lesson = (await client.get(path)).json()["lesson"]
                 attempts_path = f"{path}/lessons/{lesson['id']}/attempts"
                 incorrect = {"answers": {lesson["check"]["id"]: 1}}
                 first, duplicate = await asyncio.gather(*[
@@ -146,7 +152,7 @@ class LearningFlowTest(unittest.TestCase):
 
                 await drain_queue()
                 course = (await client.get(path)).json()
-                self.assertEqual(len(course["lessons"]), 2)
+                self.assertEqual(len(course["lessons"]), 3)
                 lesson = course["lesson"]
                 self.assertEqual(lesson["variant"], "review")
                 await client.post(f"{path}/lessons/{lesson['id']}/attempts", json={"answers": {lesson["check"]["id"]: None}})
@@ -173,14 +179,86 @@ class LearningFlowTest(unittest.TestCase):
                 self.assertEqual((failed["generation"]["state"], failed["generation"]["retryable"]), ("failed", True))
                 self.assertEqual((await client.post(next_path + "/retry")).status_code, 202)
                 await drain_queue()
-                diagnostic = (await client.get(next_path)).json()["diagnostic"]
-                await client.post(next_path + "/diagnostic", json={
-                    "answers": {question["id"]: 1 for question in diagnostic},
-                })
-                await drain_queue()
                 new_course = (await client.get(next_path)).json()
                 self.assertEqual(new_course["lesson"]["title"], "basics instruction")
                 self.assertEqual(new_course["progress"], 0)
+
+                broad = await client.post("/v1/courses", json={"goal": "Learn something new", "experience": "experienced"})
+                broad_path = f"/v1/courses/{broad.json()['id']}"
+                await drain_queue()
+                pending = (await client.get(broad_path)).json()
+                self.assertEqual(pending["stage"], "clarification")
+                self.assertEqual(pending["outline"], [])
+                self.assertEqual(pending["diagnostic"], [])
+                reply = "Yes"
+                first_reply = {"reply": reply, "clarification_revision": pending["clarification_revision"]}
+                generate.reset_mock()
+                clarified = await client.post(broad_path + "/clarification", json=first_reply)
+                self.assertEqual(clarified.status_code, 202, clarified.text)
+                await drain_queue()
+                follow_up = (await client.get(broad_path)).json()
+                self.assertEqual(follow_up["stage"], "clarification")
+                self.assertNotEqual(follow_up["clarification_revision"], first_reply["clarification_revision"])
+                self.assertEqual(follow_up["diagnostic"], [])
+                replay = await client.post(broad_path + "/clarification", json=first_reply)
+                self.assertEqual(replay.status_code, 202, replay.text)
+                self.assertEqual(replay.json()["stage"], "clarification")
+                stale = await client.post(broad_path + "/clarification", json={**first_reply, "reply": "No"})
+                self.assertEqual(stale.status_code, 409)
+                second_reply = {"reply": reply, "clarification_revision": follow_up["clarification_revision"]}
+                clarified = await client.post(broad_path + "/clarification", json=second_reply)
+                self.assertEqual(clarified.status_code, 202, clarified.text)
+                await drain_queue()
+                course = (await client.get(broad_path)).json()
+                self.assertEqual(course["stage"], "learning")
+                self.assertIsNone(course["clarification"])
+                self.assertIsNone(course["clarification_revision"])
+                self.assertEqual(course["diagnostic"], [])
+                self.assertEqual(len(course["outline"]), 2)
+                self.assertEqual([call.args[0] for call in generate.await_args_list],
+                                 [learning_ai.Intake, learning_ai.Intake, learning_ai.Lesson])
+                self.assertEqual(generate.await_args_list[1].args[2]["clarifications"], [
+                    {"question": pending["clarification"], "reply": reply},
+                    {"question": follow_up["clarification"], "reply": reply},
+                ])
+
+                legacy_id, alias_id = uuid4(), uuid4()
+                stored_question = {"id": str(uuid4()), **check("basics", "Old skill check?").model_dump()}
+                async with app.state.pool.connection() as connection:
+                    for course_id in (legacy_id, alias_id):
+                        await connection.execute(
+                            """INSERT INTO courses (id, owner_id, request, source, goal, intake_reply, stage, skills, diagnostic)
+                               SELECT %s, owner_id, request, source, goal, intake_reply, 'diagnostic', skills, %s
+                               FROM courses WHERE id = %s""",
+                            (course_id, Jsonb([stored_question]), broad.json()["id"]),
+                        )
+                legacy_path = f"/v1/courses/{legacy_id}"
+                alias_path = f"/v1/courses/{alias_id}"
+                actor = stranger
+                self.assertEqual((await client.get(legacy_path)).status_code, 404)
+                self.assertEqual((await client.post(alias_path + "/diagnostic")).status_code, 404)
+                actor = owner
+
+                for opened in await asyncio.gather(client.get(legacy_path), client.get(legacy_path)):
+                    self.assertEqual(opened.status_code, 200, opened.text)
+                    detail = opened.json()
+                    self.assertEqual(detail["stage"], "planning")
+                    self.assertEqual(detail["generation"]["kind"], "plan")
+                    self.assertEqual(detail["diagnostic"], [])
+                for suffix in ("/diagnostic", "/plan"):
+                    planned = await client.post(alias_path + suffix)
+                    self.assertEqual(planned.status_code, 202, planned.text)
+                    self.assertEqual(planned.json(), {"id": str(alias_id), "stage": "planning"})
+                self.assertEqual((await client.post(legacy_path + "/clarification", json={"reply": reply})).json()["stage"],
+                                 "planning")
+                generate.reset_mock()
+                await drain_queue()
+                for resumed_path in (legacy_path, alias_path):
+                    detail = (await client.get(resumed_path)).json()
+                    self.assertEqual(detail["stage"], "learning")
+                    self.assertEqual(len(detail["outline"]), 2)
+                    self.assertEqual(detail["diagnostic"], [])
+                self.assertEqual(sum(call.args[0] is learning_ai.Outline for call in generate.await_args_list), 2)
 
                 actor = stranger
                 self.assertEqual((await client.get(path)).status_code, 404)

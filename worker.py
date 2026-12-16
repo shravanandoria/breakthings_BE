@@ -50,7 +50,8 @@ async def build_result(course: dict, step: dict, evidence: list[dict]):
         if source["type"] == "udemy" and not source.get("import_status"):
             course["source"] = await import_udemy_outline(source)
         request = course["request"]
-        if not any((request.get("goal"), request.get("notes"), course["intake_reply"], course["source"].get("outline"))):
+        if not any((request.get("goal"), request.get("notes"), course["clarification_history"],
+                    course["source"].get("outline"))):
             return {"clarification": "What would you like to be able to do after this course?"}
         return await make_intake(course)
     if step["kind"] == "plan":
@@ -71,11 +72,12 @@ async def publish(connection, course: dict, step: dict, result) -> None:
             )
         else:
             await connection.execute(
-                """UPDATE courses SET stage = 'diagnostic', title = %s, goal = %s, clarification = NULL,
-                   source = %s, diagnostic = %s, skills = %s WHERE id = %s""",
-                (result["title"], result["goal"], Jsonb(course["source"]), Jsonb(result["diagnostic"]),
-                 Jsonb(result["skills"]), course["id"]),
+                """UPDATE courses SET title = %s, goal = %s, clarification = NULL, source = %s,
+                   skills = %s WHERE id = %s""",
+                (result["title"], result["goal"], Jsonb(course["source"]), Jsonb(result["skills"]), course["id"]),
             )
+            course["outline"] = result["outline"]
+            await queue_next_lesson(connection, course)
     elif step["kind"] == "plan":
         course["outline"] = result
         await queue_next_lesson(connection, course)
